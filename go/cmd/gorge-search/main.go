@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -21,30 +22,33 @@ import (
 )
 
 func main() {
+	if err := run((*httpx.Server).Run); err != nil {
+		fmt.Fprintf(os.Stderr, "gorge-search: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(serve func(*httpx.Server) error) error {
 	cfg, err := search.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-search: failed to load config: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 
 	se, err := search.NewEngine(cfg.Backends)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-search: failed to initialise backends: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialise backends: %w", err)
 	}
 
 	ingress, controlDB, err := search.OpenProjection(context.Background(), cfg.Projection, cfg.ServiceToken)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-search: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	if controlDB != nil {
 		defer func() { _ = controlDB.Close() }()
 	}
 	workers, err := search.PrepareProjectionDelivery(context.Background(), cfg.Projection, cfg.Backends, controlDB)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-search: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	if ingress != nil {
 		ingress.BackendDelivery = len(workers) > 0
@@ -55,20 +59,17 @@ func main() {
 	if cfg.Projection != nil && cfg.Projection.SourceOutboxDSN != "" {
 		source, err := sql.Open("mysql", cfg.Projection.SourceOutboxDSN)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "gorge-search: invalid search outbox database configuration")
-			os.Exit(1)
+			return errors.New("invalid search outbox database configuration")
 		}
 		defer func() { stopRelay(); relayWG.Wait(); _ = source.Close() }()
 		checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		rows, err := source.QueryContext(checkCtx, "SELECT eventID,payload,attempts,nextAttempt,deliveredEpoch,lastError FROM search_gorgeoutbox LIMIT 0")
 		cancel()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "gorge-search: search outbox database or schema unavailable")
-			os.Exit(1)
+			return errors.New("search outbox database or schema unavailable")
 		}
 		if err := rows.Close(); err != nil {
-			fmt.Fprintln(os.Stderr, "gorge-search: search outbox database or schema unavailable")
-			os.Exit(1)
+			return errors.New("search outbox database or schema unavailable")
 		}
 		ingress.SourceOutbox = source
 		relay := &projection.Relay{Source: source, Store: &projection.MySQLStore{DB: controlDB}, Namespace: ingress.Namespace, Targets: ingress.Targets}
@@ -85,8 +86,7 @@ func main() {
 	if cfg.Projection != nil && cfg.Projection.SourceScan != nil {
 		provider, err := search.NewSourceProvider(cfg.Projection.SourceScan, os.Getenv("GORGE_SEARCH_SOURCE_TOKEN"))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "gorge-search: invalid source scan configuration")
-			os.Exit(1)
+			return errors.New("invalid source scan configuration")
 		}
 		store := &projection.MySQLStore{DB: controlDB}
 		ingress.SourceScanner = &search.SourceScanRuntime{Store: store, Provider: provider}
@@ -137,8 +137,5 @@ func main() {
 		Token:      cfg.ServiceToken,
 	})
 
-	if err := srv.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-search: %v\n", err)
-		os.Exit(1)
-	}
+	return serve(srv)
 }

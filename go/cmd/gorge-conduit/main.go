@@ -15,10 +15,16 @@ import (
 )
 
 func main() {
+	if err := run((*httpx.Server).Run); err != nil {
+		fmt.Fprintf(os.Stderr, "gorge-conduit: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(serve func(*httpx.Server) error) error {
 	cfg, err := conduit.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-conduit: failed to load config: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 
 	srv := httpx.New(httpx.Config{
@@ -52,8 +58,5 @@ func main() {
 
 	conduit.RegisterRoutes(srv.App(), deps)
 
-	if err := srv.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-conduit: %v\n", err)
-		os.Exit(1)
-	}
+	return serve(srv)
 }
