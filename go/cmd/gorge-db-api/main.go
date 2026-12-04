@@ -18,12 +18,18 @@ import (
 )
 
 func main() {
+	if err := run((*httpx.Server).Run); err != nil {
+		fmt.Fprintf(os.Stderr, "gorge-db-api: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(serve func(*httpx.Server) error) error {
 	cfg := dbapi.LoadFromEnv()
 
 	cluster, err := cfg.BuildCluster()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-db-api: failed to load the cluster configuration: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load the cluster configuration: %w", err)
 	}
 
 	deps := buildDeps(cfg, cluster)
@@ -38,17 +44,12 @@ func main() {
 
 	dbapi.RegisterRoutes(srv.App(), deps)
 
-	// Closed explicitly rather than deferred: os.Exit below would skip a
-	// deferred close, and the connection pools are the one thing worth
-	// releasing on the way out.
-	runErr := srv.Run()
-	if closeErr := deps.Close(); closeErr != nil {
-		fmt.Fprintf(os.Stderr, "gorge-db-api: failed to close the database pools: %v\n", closeErr)
-	}
-	if runErr != nil {
-		fmt.Fprintf(os.Stderr, "gorge-db-api: %v\n", runErr)
-		os.Exit(1)
-	}
+	defer func() {
+		if err := deps.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "gorge-db-api: failed to close the database pools: %v\n", err)
+		}
+	}()
+	return serve(srv)
 }
 
 func buildDeps(cfg *dbapi.Config, cluster *dbapi.ClusterConfig) *dbapi.Deps {
