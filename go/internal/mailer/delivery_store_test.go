@@ -122,13 +122,18 @@ func TestDeliveryStoreReplaysAndFencesNoSendStates(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || got.State != tc.wanted || got.Attempt != prior.Attempt {
-				t.Fatalf("deliver = %+v, %v; want %s", got, err, tc.wanted)
-			}
-			if tc.wantOffset > 0 && (got.NextAttempt < before.Add(tc.wantOffset).Unix() || got.NextAttempt > time.Now().Add(tc.wantOffset).Unix()) {
-				t.Fatalf("next attempt = %d, want a delay of %v", got.NextAttempt, tc.wantOffset)
-			}
+			checkNoSendDelivery(t, got, err, tc.wanted, prior.Attempt, before, tc.wantOffset)
 		})
+	}
+}
+
+func checkNoSendDelivery(t *testing.T, got *contracts.MailDeliveryResult, err error, state string, attempt int, before time.Time, delay time.Duration) {
+	t.Helper()
+	if err != nil || got.State != state || got.Attempt != attempt {
+		t.Fatalf("deliver = %+v, %v; want %s", got, err, state)
+	}
+	if delay > 0 && (got.NextAttempt < before.Add(delay).Unix() || got.NextAttempt > time.Now().Add(delay).Unix()) {
+		t.Fatalf("next attempt = %d, want a delay of %v", got.NextAttempt, delay)
 	}
 }
 
@@ -180,19 +185,24 @@ func TestDeliveryStorePersistsProviderOutcomes(t *testing.T) {
 
 			before := time.Now()
 			got, err := service.Deliver(t.Context(), req)
-			if err != nil || got.State != tc.state || got.Attempt != tc.attempt || got.Revision != 4 || adapter.calls.Load() != 1 {
-				t.Fatalf("deliver = %+v, %v; provider calls = %d", got, err, adapter.calls.Load())
-			}
-			if tc.state == "accepted" && (got.MessageID != "receipt" || got.MailerKey != "primary") {
-				t.Fatalf("missing acceptance receipt: %+v", got)
-			}
-			if tc.state == "retry_wait" && (got.NextAttempt < before.Add(30*time.Second).Unix() || got.NextAttempt > time.Now().Add(45*time.Second).Unix()) {
-				t.Fatalf("retry time = %d", got.NextAttempt)
-			}
-			if tc.authorize && authorizationCalls != 1 {
-				t.Fatalf("authorization calls = %d", authorizationCalls)
+			checkProviderOutcome(t, got, err, tc.state, tc.attempt, before)
+			if adapter.calls.Load() != 1 || (tc.authorize && authorizationCalls != 1) {
+				t.Fatalf("provider calls = %d, authorization calls = %d", adapter.calls.Load(), authorizationCalls)
 			}
 		})
+	}
+}
+
+func checkProviderOutcome(t *testing.T, got *contracts.MailDeliveryResult, err error, state string, attempt int, before time.Time) {
+	t.Helper()
+	if err != nil || got.State != state || got.Attempt != attempt || got.Revision != 4 {
+		t.Fatalf("deliver = %+v, %v; want %s at attempt %d", got, err, state, attempt)
+	}
+	if state == "accepted" && (got.MessageID != "receipt" || got.MailerKey != "primary") {
+		t.Fatalf("missing acceptance receipt: %+v", got)
+	}
+	if state == "retry_wait" && (got.NextAttempt < before.Add(30*time.Second).Unix() || got.NextAttempt > time.Now().Add(45*time.Second).Unix()) {
+		t.Fatalf("retry time = %d", got.NextAttempt)
 	}
 }
 
