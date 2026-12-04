@@ -81,36 +81,18 @@ func PayloadHash(event *contracts.SearchProjection) (string, error) {
 }
 
 func Validate(event *contracts.SearchProjection) (int64, error) {
-	if event == nil || event.ProjectionVersion != 1 {
-		return 0, fmt.Errorf("projectionVersion must be 1")
-	}
-	if !utf8.ValidString(event.EventID) || event.EventID == "" || len(event.EventID) > 128 || strings.ContainsAny(event.EventID, "\x00\r\n") {
-		return 0, fmt.Errorf("invalid eventID")
-	}
-	if !namespacePattern.MatchString(event.Namespace) {
-		return 0, fmt.Errorf("invalid namespace")
-	}
-	if len(event.PHID) > 64 || !phidPattern.MatchString(event.PHID) || event.Type != strings.Split(event.PHID, "-")[1] {
-		return 0, fmt.Errorf("invalid PHID/type")
+	if err := validateProjectionIdentity(event); err != nil {
+		return 0, err
 	}
 	revision, err := strconv.ParseInt(event.Revision, 10, 64)
 	if err != nil || revision <= 0 || strconv.FormatInt(revision, 10) != event.Revision {
 		return 0, fmt.Errorf("revision must be a positive canonical int64 string")
 	}
-	if !utf8.ValidString(event.SerializerVersion) || !utf8.ValidString(event.SourceVersion) || event.SerializerVersion == "" || len(event.SerializerVersion) > 128 || event.SourceVersion == "" || len(event.SourceVersion) > 512 {
+	if !validProjectionVersion(event.SerializerVersion, 128) || !validProjectionVersion(event.SourceVersion, 512) {
 		return 0, fmt.Errorf("serializerVersion and sourceVersion required")
 	}
-	switch event.Operation {
-	case "upsert":
-		if event.Document == nil || event.Document.PHID != event.PHID || event.Document.Type != event.Type {
-			return 0, fmt.Errorf("document identity mismatch")
-		}
-	case "delete":
-		if event.Document != nil {
-			return 0, fmt.Errorf("delete must not include a document")
-		}
-	default:
-		return 0, fmt.Errorf("invalid operation")
+	if err := validateProjectionOperation(event); err != nil {
+		return 0, err
 	}
 	digest, err := PayloadHash(event)
 	if err != nil {
@@ -120,6 +102,42 @@ func Validate(event *contracts.SearchProjection) (int64, error) {
 		return 0, fmt.Errorf("payloadHash mismatch")
 	}
 	return revision, nil
+}
+
+func validateProjectionIdentity(event *contracts.SearchProjection) error {
+	if event == nil || event.ProjectionVersion != 1 {
+		return fmt.Errorf("projectionVersion must be 1")
+	}
+	if !utf8.ValidString(event.EventID) || event.EventID == "" || len(event.EventID) > 128 || strings.ContainsAny(event.EventID, "\x00\r\n") {
+		return fmt.Errorf("invalid eventID")
+	}
+	if !namespacePattern.MatchString(event.Namespace) {
+		return fmt.Errorf("invalid namespace")
+	}
+	if len(event.PHID) > 64 || !phidPattern.MatchString(event.PHID) || event.Type != strings.Split(event.PHID, "-")[1] {
+		return fmt.Errorf("invalid PHID/type")
+	}
+	return nil
+}
+
+func validProjectionVersion(value string, limit int) bool {
+	return utf8.ValidString(value) && value != "" && len(value) <= limit
+}
+
+func validateProjectionOperation(event *contracts.SearchProjection) error {
+	switch event.Operation {
+	case "upsert":
+		if event.Document == nil || event.Document.PHID != event.PHID || event.Document.Type != event.Type {
+			return fmt.Errorf("document identity mismatch")
+		}
+	case "delete":
+		if event.Document != nil {
+			return fmt.Errorf("delete must not include a document")
+		}
+	default:
+		return fmt.Errorf("invalid operation")
+	}
+	return nil
 }
 
 // Decode rejects unknown keys and trailing JSON rather than silently dropping
