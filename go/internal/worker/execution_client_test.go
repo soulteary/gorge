@@ -21,7 +21,7 @@ func TestExecutionClientPreservesFencingTokenAcrossOutcomes(t *testing.T) {
 	wantResolve := contracts.ResolveRequest{ExecutionLease: lease, Outcome: "retry", RetryWait: &wait}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Service-Token") != "fixture-token" {
-			http.Error(w, "missing service token", 401)
+			http.Error(w, "missing service token", http.StatusUnauthorized)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
