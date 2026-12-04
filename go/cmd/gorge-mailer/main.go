@@ -9,71 +9,50 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	_ "github.com/go-sql-driver/mysql"
 	"log/slog"
 	"os"
 	"strconv"
-	"sync"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	"github.com/soulteary/gorge/go/internal/mailer"
 	"github.com/soulteary/gorge/go/internal/platform/httpx"
 )
 
 func main() {
+	if err := run((*httpx.Server).Run); err != nil {
+		fmt.Fprintf(os.Stderr, "gorge-mailer: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(serve func(*httpx.Server) error) error {
 	cfg, err := mailer.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-mailer: failed to load config: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 
 	dispatcher, err := mailer.NewDispatcher(cfg.Mailers, cfg.RetryPolicy())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-mailer: failed to initialise mailers: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialise mailers: %w", err)
 	}
 
 	var delivery *mailer.DeliveryService
 	if dsn := os.Getenv("GORGE_MAILER_DELIVERY_DSN"); dsn != "" {
 		db, err := sql.Open("mysql", dsn)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "invalid delivery DSN")
-			os.Exit(1)
+			return errors.New("invalid delivery DSN")
 		}
 		defer func() {
 			if err := db.Close(); err != nil {
 				slog.Error("database close failed", "error", err)
 			}
 		}()
-		nativeDispatcher, err := mailer.NewDispatcher(cfg.Mailers, mailer.RetryPolicy{})
+		delivery, err = configureDelivery(cfg, db)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if cfg.ServiceToken == "" {
-			fmt.Fprintln(os.Stderr, "native delivery requires nonempty service token")
-			os.Exit(1)
-		}
-		limit := 4
-		if raw := os.Getenv("GORGE_MAILER_DELIVERY_CONCURRENCY"); raw != "" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n < 1 || n > 64 {
-				fmt.Fprintln(os.Stderr, "delivery concurrency must be 1..64")
-				os.Exit(1)
-			}
-			limit = n
-		}
-		delivery = &mailer.DeliveryService{DB: db, Dispatcher: nativeDispatcher, Slots: make(chan struct{}, limit)}
-		authorizationURI := os.Getenv("GORGE_MAILER_AUTHORIZATION_CONDUIT_URI")
-		authorizationToken := os.Getenv("GORGE_MAILER_AUTHORIZATION_CONDUIT_TOKEN")
-		if authorizationURI != "" || authorizationToken != "" {
-			authorizer, err := mailer.NewAttemptAuthorizer(authorizationURI, authorizationToken)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "mail authorization configuration refused")
-				os.Exit(1)
-			}
-			delivery.AuthorizeAttempt = authorizer
+			return err
 		}
 	}
 	srv := httpx.New(httpx.Config{
@@ -105,34 +84,64 @@ func main() {
 		Delivery:   delivery,
 	})
 
-	recoveryCtx, stopRecovery := context.WithCancel(context.Background())
-	var recoveryWG sync.WaitGroup
 	if delivery != nil {
-		recoveryWG.Add(1)
+		recoveryCtx, stopRecovery := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		defer func() {
+			stopRecovery()
+			<-done
+		}()
 		go func() {
-			defer recoveryWG.Done()
-			ticker := time.NewTicker(5 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-recoveryCtx.Done():
-					return
-				case <-ticker.C:
-					ctx, cancel := context.WithTimeout(recoveryCtx, 5*time.Second)
-					err := delivery.Recover(ctx)
-					cancel()
-					if err != nil && recoveryCtx.Err() == nil {
-						slog.Error("mail delivery recovery pending", "error", err)
-					}
-				}
-			}
+			defer close(done)
+			recoverDeliveries(recoveryCtx, delivery)
 		}()
 	}
-	runErr := srv.Run()
-	stopRecovery()
-	recoveryWG.Wait()
-	if err := runErr; err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-mailer: %v\n", err)
-		os.Exit(1)
+	return serve(srv)
+}
+
+func configureDelivery(cfg *mailer.Config, db *sql.DB) (*mailer.DeliveryService, error) {
+	nativeDispatcher, err := mailer.NewDispatcher(cfg.Mailers, mailer.RetryPolicy{})
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ServiceToken == "" {
+		return nil, errors.New("native delivery requires nonempty service token")
+	}
+	limit := 4
+	if raw := os.Getenv("GORGE_MAILER_DELIVERY_CONCURRENCY"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 64 {
+			return nil, errors.New("delivery concurrency must be 1..64")
+		}
+		limit = n
+	}
+	delivery := &mailer.DeliveryService{DB: db, Dispatcher: nativeDispatcher, Slots: make(chan struct{}, limit)}
+	authorizationURI := os.Getenv("GORGE_MAILER_AUTHORIZATION_CONDUIT_URI")
+	authorizationToken := os.Getenv("GORGE_MAILER_AUTHORIZATION_CONDUIT_TOKEN")
+	if authorizationURI != "" || authorizationToken != "" {
+		authorizer, err := mailer.NewAttemptAuthorizer(authorizationURI, authorizationToken)
+		if err != nil {
+			return nil, errors.New("mail authorization configuration refused")
+		}
+		delivery.AuthorizeAttempt = authorizer
+	}
+	return delivery, nil
+}
+
+func recoverDeliveries(ctx context.Context, delivery *mailer.DeliveryService) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			batch, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := delivery.Recover(batch)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Error("mail delivery recovery pending", "error", err)
+			}
+		}
 	}
 }
