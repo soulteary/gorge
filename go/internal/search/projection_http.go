@@ -44,6 +44,10 @@ type ProjectionIngress struct {
 // OpenProjection verifies the operator-applied schema without creating tables.
 // The returned ingress only queues deliveries; it does not claim backend apply.
 func OpenProjection(ctx context.Context, cfg *ProjectionConfig, token string) (*ProjectionIngress, *sql.DB, error) {
+	return openProjection(ctx, cfg, token, sql.Open)
+}
+
+func openProjection(ctx context.Context, cfg *ProjectionConfig, token string, open func(string, string) (*sql.DB, error)) (*ProjectionIngress, *sql.DB, error) {
 	if cfg == nil {
 		return nil, nil, nil
 	}
@@ -56,7 +60,7 @@ func OpenProjection(ctx context.Context, cfg *ProjectionConfig, token string) (*
 	if err := projection.ValidateTargets(cfg.Targets); err != nil {
 		return nil, nil, err
 	}
-	db, err := sql.Open("mysql", cfg.ControlDSN)
+	db, err := open("mysql", cfg.ControlDSN)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid projection database configuration")
 	}
@@ -64,26 +68,10 @@ func OpenProjection(ctx context.Context, cfg *ProjectionConfig, token string) (*
 	db.SetConnMaxLifetime(5 * time.Minute)
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	// Probe every persisted column used by acceptance. Empty tables are valid.
-	probes := []string{
-		"SELECT namespace,eventID,envelopeHash,envelope,response FROM search_projection_inbox LIMIT 0",
-		"SELECT namespace,phid,revision,contentHash FROM search_projection_revision LIMIT 0",
-		"SELECT namespace,phid,revision,envelope FROM search_projection_head LIMIT 0",
-		"SELECT namespace,backendID,generationID,phid,revision,eventID,status,createdEpoch,leaseOwner,leaseEpoch,leaseExpires,leaseRenewals,attempts,nextAttempt,lastError,appliedEpoch FROM search_projection_delivery LIMIT 0",
-	}
-	if cfg.SourceScan != nil && !cfg.Rebuild {
+	probes, err := projectionSchemaProbes(cfg)
+	if err != nil {
 		_ = db.Close()
-		return nil, nil, fmt.Errorf("source scanning requires opt-in rebuild")
-	}
-	if cfg.SourceScan != nil {
-		probes = append(probes, "SELECT namespace,jobID,backendID,generationID,catalog,createdEpoch FROM search_projection_source_job LIMIT 0", "SELECT namespace,jobID,className,upperID,cursorID,status,pages,materialized,missing,noEngine,leaseOwner,leaseEpoch,leaseExpires,nextAttempt FROM search_projection_source_shard LIMIT 0")
-	}
-	if cfg.Rebuild {
-		if len(cfg.Deliveries) == 0 {
-			_ = db.Close()
-			return nil, nil, fmt.Errorf("rebuild requires bound delivery generations")
-		}
-		probes = append(probes, "SELECT namespace,jobID,backendID,generationID,upperPHID,cursorPHID,status,pages,leaseOwner,leaseEpoch,leaseExpires,nextAttempt,createdEpoch FROM search_projection_rebuild LIMIT 0", "SELECT id,namespace,jobID,knownHeads,unappliedHeads,transportCaughtUp,observedEpoch FROM search_projection_rebuild_check LIMIT 0")
+		return nil, nil, err
 	}
 	for _, query := range probes {
 		rows, e := db.QueryContext(checkCtx, query)
@@ -101,6 +89,29 @@ func OpenProjection(ctx context.Context, cfg *ProjectionConfig, token string) (*
 		ingress.Rebuilder = &projection.MySQLStore{DB: db}
 	}
 	return ingress, db, nil
+}
+
+func projectionSchemaProbes(cfg *ProjectionConfig) ([]string, error) {
+	// Probe every persisted column used by acceptance. Empty tables are valid.
+	probes := []string{
+		"SELECT namespace,eventID,envelopeHash,envelope,response FROM search_projection_inbox LIMIT 0",
+		"SELECT namespace,phid,revision,contentHash FROM search_projection_revision LIMIT 0",
+		"SELECT namespace,phid,revision,envelope FROM search_projection_head LIMIT 0",
+		"SELECT namespace,backendID,generationID,phid,revision,eventID,status,createdEpoch,leaseOwner,leaseEpoch,leaseExpires,leaseRenewals,attempts,nextAttempt,lastError,appliedEpoch FROM search_projection_delivery LIMIT 0",
+	}
+	if cfg.SourceScan != nil && !cfg.Rebuild {
+		return nil, fmt.Errorf("source scanning requires opt-in rebuild")
+	}
+	if cfg.SourceScan != nil {
+		probes = append(probes, "SELECT namespace,jobID,backendID,generationID,catalog,createdEpoch FROM search_projection_source_job LIMIT 0", "SELECT namespace,jobID,className,upperID,cursorID,status,pages,materialized,missing,noEngine,leaseOwner,leaseEpoch,leaseExpires,nextAttempt FROM search_projection_source_shard LIMIT 0")
+	}
+	if cfg.Rebuild {
+		if len(cfg.Deliveries) == 0 {
+			return nil, fmt.Errorf("rebuild requires bound delivery generations")
+		}
+		probes = append(probes, "SELECT namespace,jobID,backendID,generationID,upperPHID,cursorPHID,status,pages,leaseOwner,leaseEpoch,leaseExpires,nextAttempt,createdEpoch FROM search_projection_rebuild LIMIT 0", "SELECT id,namespace,jobID,knownHeads,unappliedHeads,transportCaughtUp,observedEpoch FROM search_projection_rebuild_check LIMIT 0")
+	}
+	return probes, nil
 }
 
 func registerProjectionRoutes(app fiber.Router, deps *Deps) {
