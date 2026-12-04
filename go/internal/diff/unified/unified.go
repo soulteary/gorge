@@ -231,23 +231,8 @@ func lcs(a, b []line) []editOp {
 		return ops
 	}
 
-	// A contiguous table makes the cell budget an actual bound on table
-	// storage, without one row allocation and slice header per input line.
 	width := m + 1
-	dp := make([]int, (n+1)*width)
-
-	for i := 1; i <= n; i++ {
-		for j := 1; j <= m; j++ {
-			if a[i-1] == b[j-1] {
-				dp[i*width+j] = dp[(i-1)*width+j-1] + 1
-			} else if dp[(i-1)*width+j] >= dp[i*width+j-1] {
-				dp[i*width+j] = dp[(i-1)*width+j]
-			} else {
-				dp[i*width+j] = dp[i*width+j-1]
-			}
-		}
-	}
-
+	dp := lcsLengths(a, b, width)
 	// Backtrack to produce edit operations. Preferring insert over delete on a
 	// tie is what makes a replaced line come out as -old before +new, the
 	// order GNU emits and the order the hunk parser expects.
@@ -273,6 +258,26 @@ func lcs(a, b []line) []editOp {
 	}
 
 	return ops
+}
+
+func lcsLengths(a, b []line, width int) []int {
+	// A contiguous table makes the cell budget an actual bound on table
+	// storage, without one row allocation and slice header per input line.
+	dp := make([]int, (len(a)+1)*width)
+
+	for i := 1; i <= len(a); i++ {
+		for j := 1; j <= len(b); j++ {
+			if a[i-1] == b[j-1] {
+				dp[i*width+j] = dp[(i-1)*width+j-1] + 1
+			} else if dp[(i-1)*width+j] >= dp[i*width+j-1] {
+				dp[i*width+j] = dp[(i-1)*width+j]
+			} else {
+				dp[i*width+j] = dp[i*width+j-1]
+			}
+		}
+	}
+
+	return dp
 }
 
 // formatRange renders one side of a hunk header. Every hunk starts at line 1
