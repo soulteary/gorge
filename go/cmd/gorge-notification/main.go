@@ -8,6 +8,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/soulteary/gorge/go/internal/notification"
@@ -17,10 +18,16 @@ import (
 )
 
 func main() {
+	if err := run(os.Stderr, httpx.RunAll); err != nil {
+		fmt.Fprintf(os.Stderr, "gorge-notification: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(stderr io.Writer, serve func(...*httpx.Server) error) error {
 	cfg, err := notification.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-notification: failed to load config: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 
 	// One hub behind both ports: the admin port publishes into it and the
@@ -30,7 +37,7 @@ func main() {
 
 	peers := peer.NewList()
 	defer peers.Close()
-	fmt.Fprintf(os.Stderr, "gorge-notification: fingerprint %s\n", peers.Fingerprint())
+	_, _ = fmt.Fprintf(stderr, "gorge-notification: fingerprint %s\n", peers.Fingerprint())
 	for _, spec := range cfg.Cluster {
 		peers.AddPeer(peer.NewPeer(spec.Host, spec.Port, spec.Protocol))
 	}
@@ -65,8 +72,5 @@ func main() {
 	// RunAll rather than a Run per port: one signal registration shuts both
 	// down, and a port that fails to bind takes the other with it instead of
 	// leaving half a service listening.
-	if err := httpx.RunAll(servers...); err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-notification: %v\n", err)
-		os.Exit(1)
-	}
+	return serve(servers...)
 }

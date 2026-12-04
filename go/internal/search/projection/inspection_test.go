@@ -35,15 +35,20 @@ func TestEventStatusReportsAcceptedRevisionAndDeliveryAge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.LatestRevision != "43" || status.Receipt.Revision != "42" || status.ObservedEpoch != now || len(status.Deliveries) != 2 {
-		t.Fatalf("event status = %+v", status)
-	}
+	checkObservedEvent(t, status, now)
 	first, second := status.Deliveries[0], status.Deliveries[1]
 	if first.Target != blue || !first.LeaseExpired || first.Attempts != 2 || first.AppliedEpoch != nil || first.LastError != "backend_delivery_failed" {
 		t.Fatalf("running delivery = %+v", first)
 	}
 	if second.Target != green || second.LeaseExpired || second.AppliedEpoch == nil || *second.AppliedEpoch != 110 || second.LastError != "" {
 		t.Fatalf("applied delivery = %+v", second)
+	}
+}
+
+func checkObservedEvent(t *testing.T, status *EventStatus, now int64) {
+	t.Helper()
+	if status.LatestRevision != "43" || status.Receipt.Revision != "42" || status.ObservedEpoch != now || len(status.Deliveries) != 2 {
+		t.Fatalf("event status = %+v", status)
 	}
 }
 
