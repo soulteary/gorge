@@ -16,17 +16,18 @@ import (
 )
 
 func main() {
-	if e := run(); e != nil {
+	open := func(dsn string) (*sql.DB, error) { return sql.Open("mysql", dsn) }
+	if e := run(open, (*httpx.Server).Run); e != nil {
 		fmt.Fprintln(os.Stderr, "gorge-integrations: startup/runtime failure")
 		os.Exit(1)
 	}
 }
-func run() error {
+func run(open func(string) (*sql.DB, error), serve func(*httpx.Server) error) error {
 	cfg, e := integrations.Load(os.Getenv("GORGE_INTEGRATIONS_CONFIG_FILE"))
 	if e != nil {
 		return e
 	}
-	db, e := sql.Open("mysql", cfg.DSN)
+	db, e := open(cfg.DSN)
 	if e != nil {
 		return e
 	}
@@ -36,7 +37,7 @@ func run() error {
 	store := integrations.Store{DB: db}
 	var facts *sql.DB
 	if cfg.FactDSN != "" {
-		facts, e = sql.Open("mysql", cfg.FactDSN)
+		facts, e = open(cfg.FactDSN)
 		if e != nil {
 			return e
 		}
@@ -132,7 +133,7 @@ func run() error {
 			}
 		}
 	}()
-	e = srv.Run()
+	e = serve(srv)
 	cancel()
 	wg.Wait()
 	return e
