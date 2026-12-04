@@ -32,6 +32,10 @@ func DefaultRetryPolicy() RetryPolicy { return RetryPolicy{MaxAttempts: 3} }
 // dbapi.IsRetryableConnectErr recognises (timeout, refused). A non-retryable
 // error, or the last attempt, returns immediately.
 func ConnectWithRetry(dsn dbapi.DSN, readOnly bool, policy RetryPolicy) (*dbapi.Conn, error) {
+	return connectWithRetry(dsn, readOnly, policy, dbapi.NewConn)
+}
+
+func connectWithRetry(dsn dbapi.DSN, readOnly bool, policy RetryPolicy, open dbapi.ConnFactory) (*dbapi.Conn, error) {
 	maxAttempts := policy.MaxAttempts
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -39,7 +43,7 @@ func ConnectWithRetry(dsn dbapi.DSN, readOnly bool, policy RetryPolicy) (*dbapi.
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		conn, err := dbapi.NewConn(dsn, readOnly)
+		conn, err := open(dsn, readOnly)
 		if err != nil {
 			lastErr = err
 			if dbapi.IsRetryableConnectErr(err) && attempt < maxAttempts {
