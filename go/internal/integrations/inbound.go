@@ -5,10 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"github.com/soulteary/gorge/go/internal/platform/conduitclient"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/soulteary/gorge/go/internal/platform/conduitclient"
 )
 
 type Attachment struct {
@@ -35,7 +36,6 @@ type Intake struct {
 
 func Normalize(in Intake) (Inbound, error) {
 	m := Inbound{Provider: in.Provider, Headers: map[string]string{}, Attachments: in.Attachments}
-	put := func(k, v string) { m.Headers[strings.ToLower(strings.TrimSpace(k))] = v }
 	switch in.Provider {
 	case "raw":
 		var err error
@@ -54,81 +54,99 @@ func Normalize(in Intake) (Inbound, error) {
 			}
 		}
 		for _, h := range headers {
-			put(h[0], h[1])
+			m.setHeader(h[0], h[1])
 		}
-		put("to", in.Fields["recipient"])
-		put("from", in.Fields["from"])
-		put("subject", in.Fields["subject"])
+		m.setHeader("to", in.Fields["recipient"])
+		m.setHeader("from", in.Fields["from"])
+		m.setHeader("subject", in.Fields["subject"])
 		m.Text = in.Fields["stripped-text"]
 		m.HTML = in.Fields["stripped-html"]
 	case "sendgrid":
 		for _, h := range strings.Split(in.Fields["headers"], "\n") {
 			if k, v, ok := strings.Cut(h, ":"); ok {
-				put(k, strings.TrimSpace(v))
+				m.setHeader(k, strings.TrimSpace(v))
 			}
 		}
-		put("to", in.Fields["to"])
-		put("from", in.Fields["from"])
-		put("subject", in.Fields["subject"])
+		m.setHeader("to", in.Fields["to"])
+		m.setHeader("from", in.Fields["from"])
+		m.setHeader("subject", in.Fields["subject"])
 		m.Text = in.Fields["text"]
 		m.HTML = in.Fields["html"]
 	case "postmark":
-		var p struct {
-			To, From, Cc, Subject, TextBody, HtmlBody, MessageID string
-			Headers                                              []struct{ Name, Value string }
-			Attachments                                          []struct{ Name, Content string }
-		}
-		if json.Unmarshal(in.Postmark, &p) != nil {
-			return m, errors.New("invalid Postmark payload")
-		}
-		for _, h := range p.Headers {
-			put(h.Name, h.Value)
-		}
-		put("to", p.To)
-		put("from", p.From)
-		put("cc", p.Cc)
-		put("subject", p.Subject)
-		if m.Headers["message-id"] == "" {
-			put("message-id", p.MessageID)
-		}
-		m.Text = p.TextBody
-		m.HTML = p.HtmlBody
-		for _, a := range p.Attachments {
-			m.Attachments = append(m.Attachments, Attachment{Name: a.Name, Data: a.Content})
+		if err := normalizePostmark(in.Postmark, &m); err != nil {
+			return m, err
 		}
 	default:
 		return m, errors.New("unsupported provider")
 	}
+	err := validateInbound(&m, in.IngressID)
+	return m, err
+}
+
+func (m *Inbound) setHeader(key, value string) {
+	m.Headers[strings.ToLower(strings.TrimSpace(key))] = value
+}
+
+func normalizePostmark(raw json.RawMessage, m *Inbound) error {
+	var p struct {
+		To, From, Cc, Subject, TextBody, HtmlBody, MessageID string
+		Headers                                              []struct{ Name, Value string }
+		Attachments                                          []struct{ Name, Content string }
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return errors.New("invalid Postmark payload")
+	}
+	for _, h := range p.Headers {
+		m.setHeader(h.Name, h.Value)
+	}
+	m.setHeader("to", p.To)
+	m.setHeader("from", p.From)
+	m.setHeader("cc", p.Cc)
+	m.setHeader("subject", p.Subject)
+	if m.Headers["message-id"] == "" {
+		m.setHeader("message-id", p.MessageID)
+	}
+	m.Text = p.TextBody
+	m.HTML = p.HtmlBody
+	for _, a := range p.Attachments {
+		m.Attachments = append(m.Attachments, Attachment{Name: a.Name, Data: a.Content})
+	}
+	return nil
+}
+
+var inboundIngressID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+func validateInbound(m *Inbound, ingressID string) error {
 	if m.Headers["to"] == "" || m.Headers["from"] == "" || len(m.Headers) > 100 || len(m.Attachments) > 50 {
-		return m, errors.New("invalid inbound message")
+		return errors.New("invalid inbound message")
 	}
 	if m.Headers["message-id"] == "" {
-		if !regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(in.IngressID) {
-			return m, errors.New("mail without Message-ID requires an ingress identity")
+		if !inboundIngressID.MatchString(ingressID) {
+			return errors.New("mail without Message-ID requires an ingress identity")
 		}
-		m.IngressID = in.IngressID
+		m.IngressID = ingressID
 	}
 	size := len(m.Text) + len(m.HTML)
 	for k, v := range m.Headers {
 		if len(k) > 128 || len(v) > 65536 {
-			return m, errors.New("oversized header")
+			return errors.New("oversized header")
 		}
 		size += len(k) + len(v)
 	}
 	for _, a := range m.Attachments {
 		if len(a.Name) > 255 {
-			return m, errors.New("invalid attachment name")
+			return errors.New("invalid attachment name")
 		}
 		b, e := base64.StdEncoding.DecodeString(a.Data)
 		if e != nil {
-			return m, errors.New("invalid attachment encoding")
+			return errors.New("invalid attachment encoding")
 		}
 		size += len(b)
 	}
 	if size > 6*1024*1024 {
-		return m, errors.New("inbound message exceeds 6 MiB")
+		return errors.New("inbound message exceeds 6 MiB")
 	}
-	return m, nil
+	return nil
 }
 
 // Replay is safe at the PHP receipt boundary. A business execution interrupted

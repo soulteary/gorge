@@ -93,14 +93,30 @@ func (p Policy) Validate() error {
 	if s.Column == "cacheExpires" && p.Mode != "expires_at" || s.Column != "cacheExpires" && p.Mode == "expires_at" {
 		return fmt.Errorf("%s: incompatible mode", p.ID)
 	}
-	if p.RetentionSeconds < 0 || p.RetentionSeconds > 3153600000 || p.Mode == "retention_seconds" && p.RetentionSeconds == 0 || p.Mode != "retention_seconds" && p.RetentionSeconds != 0 {
+	if !p.validRetention() {
 		return fmt.Errorf("%s: invalid retention", p.ID)
 	}
-	if p.IntervalSeconds < 60 || p.IntervalSeconds > 604800 || p.BatchRows < 1 || p.BatchRows > 100 || p.BatchTimeoutMS < 100 || p.BatchTimeoutMS > 2000 || p.RunSeconds < 1 || p.RunSeconds > 30 || p.RunRows < 1 || p.RunRows > 10000 {
+	if !p.validRunBudget() {
 		return fmt.Errorf("%s: budget outside limits", p.ID)
 	}
 	return nil
 }
+
+func (p Policy) validRetention() bool {
+	if p.Mode == "retention_seconds" {
+		return p.RetentionSeconds > 0 && p.RetentionSeconds <= 3153600000
+	}
+	return p.RetentionSeconds == 0
+}
+
+func (p Policy) validRunBudget() bool {
+	return p.IntervalSeconds >= 60 && p.IntervalSeconds <= 604800 &&
+		p.BatchRows >= 1 && p.BatchRows <= 100 &&
+		p.BatchTimeoutMS >= 100 && p.BatchTimeoutMS <= 2000 &&
+		p.RunSeconds >= 1 && p.RunSeconds <= 30 &&
+		p.RunRows >= 1 && p.RunRows <= 10000
+}
+
 func predicate(s Spec) string { return "`" + s.Column + "` IS NOT NULL AND `" + s.Column + "` < ?" }
 func deleteSQL(s Spec) string {
 	return "DELETE FROM `" + s.Table + "` WHERE " + predicate(s) + " ORDER BY `" + s.Column + "`, `id` LIMIT ?"
