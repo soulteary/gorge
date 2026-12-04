@@ -93,21 +93,33 @@ esac
 func TestDecoderProbeClassifiesMetadataAndProcessFailures(t *testing.T) {
 	data := codecFixture(t, "png", 64, 40, 1)
 	for _, tc := range []struct {
-		name, reply, code string
-		frames            int
+		name, metadata, diagnostic, code string
+		frames                           int
 	}{
-		{"static", "printf '%s\\n' 'PNG 3 2 1'", "", 1},
-		{"animated", "printf '%s\\n' 'PNG 64 40 2'", "", 2},
-		{"malformed metadata", "printf '%s\\n' 'PNG 3 2'", "ERR_INVALID_IMAGE", 0},
-		{"invalid dimensions", "printf '%s\\n' 'PNG x 2 1'", "ERR_INVALID_IMAGE", 0},
-		{"too many frames", "printf '%s\\n' 'PNG 64 40 101'", "ERR_TOO_LARGE", 0},
-		{"decoder timeout", "echo 'time limit reached' >&2; exit 1", "ERR_IMAGE_TIMEOUT", 0},
-		{"decoder capacity", "echo 'cache resources exhausted' >&2; exit 1", "ERR_TOO_LARGE", 0},
-		{"decoder rejected", "echo 'bad image' >&2; exit 1", "ERR_INVALID_IMAGE", 0},
+		{name: "static", metadata: "PNG 3 2 1", frames: 1},
+		{name: "animated", metadata: "PNG 64 40 2", frames: 2},
+		{name: "malformed metadata", metadata: "PNG 3 2", code: "ERR_INVALID_IMAGE"},
+		{name: "invalid dimensions", metadata: "PNG x 2 1", code: "ERR_INVALID_IMAGE"},
+		{name: "too many frames", metadata: "PNG 64 40 101", code: "ERR_TOO_LARGE"},
+		{name: "decoder timeout", diagnostic: "time limit reached", code: "ERR_IMAGE_TIMEOUT"},
+		{name: "decoder capacity", diagnostic: "cache resources exhausted", code: "ERR_TOO_LARGE"},
+		{name: "decoder rejected", diagnostic: "bad image", code: "ERR_INVALID_IMAGE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			binary := writeDecoderFixture(t, dir, "decoder", []byte("#!/bin/sh\n"+tc.reply+"\n"), 0700)
+			const reply = `#!/bin/sh
+if [ -f "$MAGICK_CONFIGURE_PATH/diagnostic" ]; then
+  cat "$MAGICK_CONFIGURE_PATH/diagnostic" >&2
+  exit 1
+fi
+cat "$MAGICK_CONFIGURE_PATH/metadata"
+`
+			if tc.diagnostic == "" {
+				writeDecoderFixture(t, dir, "metadata", []byte(tc.metadata+"\n"), 0600)
+			} else {
+				writeDecoderFixture(t, dir, "diagnostic", []byte(tc.diagnostic+"\n"), 0600)
+			}
+			binary := writeDecoderFixture(t, dir, "decoder", []byte(reply), 0700)
 			s := &Service{Binary: binary, PolicyDir: dir, Timeout: 10 * time.Second, slots: make(chan struct{}, 1)}
 			info, err := s.Probe(t.Context(), data)
 			if tc.code != "" {
