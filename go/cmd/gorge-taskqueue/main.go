@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -20,25 +21,35 @@ import (
 )
 
 func main() {
+	if err := run(newStore, (*httpx.Server).Run); err != nil {
+		fmt.Fprintf(os.Stderr, "gorge-taskqueue: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(open func(*taskqueue.Config) (taskqueue.Store, error), serve func(*httpx.Server) error) error {
 	cfg := taskqueue.LoadFromEnv()
 
-	store, err := newStore(cfg)
+	store, err := open(cfg)
 	if err != nil {
 		// Only a malformed configuration reaches here. An unreachable backend
 		// does not: the pool is opened lazily, so the service starts, reports
 		// itself unready and keeps retrying — which is what lets it be ordered
 		// before the Phorge container that runs bin/storage upgrade.
-		fmt.Fprintf(os.Stderr, "gorge-taskqueue: failed to open the %s backend: %v\n", cfg.Backend, err)
-		os.Exit(1)
+		return fmt.Errorf("failed to open the %s backend: %w", cfg.Backend, err)
 	}
+
+	defer func() {
+		if err := store.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "gorge-taskqueue: failed to close the %s backend: %v\n", cfg.Backend, err)
+		}
+	}()
 
 	var scheduler *taskqueue.Scheduler
 	if cfg.SchedulerEnabled {
 		mysqlStore, ok := store.(*taskqueue.MySQLStore)
 		if !ok || strings.TrimSpace(cfg.SchedulerConduitURI) == "" || strings.TrimSpace(cfg.SchedulerConduitToken) == "" {
-			fmt.Fprintln(os.Stderr, "scheduler requires MySQL and an authenticated Conduit source")
-			_ = store.Close()
-			os.Exit(1)
+			return errors.New("scheduler requires MySQL and an authenticated Conduit source")
 		}
 		scheduler = &taskqueue.Scheduler{Store: mysqlStore, Source: taskqueue.NewScheduleSource(cfg.SchedulerConduitURI, cfg.SchedulerConduitToken)}
 	}
@@ -75,20 +86,11 @@ func main() {
 	} else {
 		close(done)
 	}
-	runErr := srv.Run()
-	cancel()
-	<-done
-
-	// Closed explicitly rather than deferred: os.Exit below would skip a
-	// deferred close, and the connection pool is the one thing worth releasing
-	// on the way out.
-	if closeErr := store.Close(); closeErr != nil {
-		fmt.Fprintf(os.Stderr, "gorge-taskqueue: failed to close the %s backend: %v\n", cfg.Backend, closeErr)
-	}
-	if runErr != nil {
-		fmt.Fprintf(os.Stderr, "gorge-taskqueue: %v\n", runErr)
-		os.Exit(1)
-	}
+	defer func() {
+		cancel()
+		<-done
+	}()
+	return serve(srv)
 }
 
 // newStore builds the store the configured backend selects. mysql is the
