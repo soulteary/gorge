@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -19,68 +20,52 @@ import (
 )
 
 func main() {
+	if err := run((*httpx.Server).Run); err != nil {
+		fmt.Fprintf(os.Stderr, "gorge-file-storage: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(serve func(*httpx.Server) error) error {
 	cfg := filestorage.LoadFromEnv()
 
 	router, err := filestorage.NewRouterFromConfig(cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gorge-file-storage: failed to initialise the storage backends: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to initialise the storage backends: %w", err)
 	}
+
+	defer func() {
+		if err := router.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "gorge-file-storage: failed to close the storage backends: %v\n", err)
+		}
+	}()
 
 	var uploads *filestorage.Uploads
 	if cfg.UploadRoot != "" {
 		if cfg.ServiceToken == "" {
-			fmt.Fprintln(os.Stderr, "uploads require a service token")
-			os.Exit(1)
+			return errors.New("uploads require a service token")
 		}
 		uploads, err = filestorage.NewUploads(cfg.UploadRoot)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return err
 		}
 	}
-	var deletionDB *sql.DB
-	if cfg.DeletionDSN != "" {
-		if err = filestorage.ValidateDeletionDatabase(cfg.Namespace, cfg.DeletionDSN); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if cfg.ServiceToken == "" {
-			fmt.Fprintln(os.Stderr, "deletion consumer requires a service token")
-			os.Exit(1)
-		}
-		deletionDB, err = filestorage.OpenDB(cfg.DeletionDSN)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
+	deletionDB, err := openDeletionDatabase(cfg)
+	if err != nil {
+		return err
+	}
+	if deletionDB != nil {
+		defer func() { _ = deletionDB.Close() }()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	defer func() {
+		cancel()
+		<-done
+	}()
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if deletionDB != nil {
-					batch, c := context.WithTimeout(ctx, 30*time.Second)
-					err := filestorage.ProcessDeletion(batch, deletionDB, router, uploads)
-					c()
-					if err != nil {
-						slog.Error("file deletion retry failed", "error", err)
-					}
-				}
-				if uploads != nil {
-					if err := uploads.SweepExpired(ctx, 100); err != nil {
-						slog.Error("upload expiry failed", "error", err)
-					}
-				}
-			}
-		}
+		runMaintenance(ctx, deletionDB, router, uploads)
 	}()
 	srv := httpx.New(httpx.Config{
 		ListenAddr: cfg.ListenAddr,
@@ -112,20 +97,43 @@ func main() {
 		DeletionEnabled: deletionDB != nil,
 	})
 
-	// Closed explicitly rather than deferred: os.Exit below would skip a
-	// deferred close, and the connection pool is the one thing here worth
-	// releasing on the way out.
-	runErr := srv.Run()
-	cancel()
-	<-done
-	if deletionDB != nil {
-		_ = deletionDB.Close()
+	return serve(srv)
+}
+
+func openDeletionDatabase(cfg *filestorage.Config) (*sql.DB, error) {
+	if cfg.DeletionDSN == "" {
+		return nil, nil
 	}
-	if closeErr := router.Close(); closeErr != nil {
-		fmt.Fprintf(os.Stderr, "gorge-file-storage: failed to close the storage backends: %v\n", closeErr)
+	if err := filestorage.ValidateDeletionDatabase(cfg.Namespace, cfg.DeletionDSN); err != nil {
+		return nil, err
 	}
-	if runErr != nil {
-		fmt.Fprintf(os.Stderr, "gorge-file-storage: %v\n", runErr)
-		os.Exit(1)
+	if cfg.ServiceToken == "" {
+		return nil, errors.New("deletion consumer requires a service token")
+	}
+	return filestorage.OpenDB(cfg.DeletionDSN)
+}
+
+func runMaintenance(ctx context.Context, db *sql.DB, router *filestorage.Router, uploads *filestorage.Uploads) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if db != nil {
+				batch, cancel := context.WithTimeout(ctx, 30*time.Second)
+				err := filestorage.ProcessDeletion(batch, db, router, uploads)
+				cancel()
+				if err != nil {
+					slog.Error("file deletion retry failed", "error", err)
+				}
+			}
+			if uploads != nil {
+				if err := uploads.SweepExpired(ctx, 100); err != nil {
+					slog.Error("upload expiry failed", "error", err)
+				}
+			}
+		}
 	}
 }
