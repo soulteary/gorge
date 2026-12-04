@@ -30,7 +30,7 @@ func TestIndexSanityRequiresLiveIndexSettingsAndMapping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			def := engine.BackendDef{Type: "elasticsearch", Version: 8, Index: "shadow", Roles: []string{"read"}}
 			cfg := New(def).buildIndexConfig([]string{"TASK"})
-			var mapping any = cfg["mappings"]
+			mapping := cfg["mappings"]
 			if tc.name == "mapping differs" {
 				mapping = map[string]any{"properties": map[string]any{"title": map[string]string{"type": "keyword"}}}
 			}
