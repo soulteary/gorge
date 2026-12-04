@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,6 +26,10 @@ func main() {
 	}
 }
 func run() error {
+	return runMaintenance(os.Args[1:], os.Stdout, sql.Open, (*httpx.Server).Run)
+}
+
+func runMaintenance(args []string, output io.Writer, open func(string, string) (*sql.DB, error), serve func(*httpx.Server) error) error {
 	store := &cleanup.Store{DBs: map[string]*sql.DB{}}
 	for _, role := range []string{"cache", "conduit", "daemon", "differential", "multimeter"} {
 		dsn := os.Getenv("GORGE_MAINTENANCE_" + strings.ToUpper(role) + "_DSN")
@@ -41,7 +46,7 @@ func run() error {
 		cfg.Timeout = 3 * time.Second
 		cfg.ReadTimeout = 3 * time.Second
 		cfg.WriteTimeout = 3 * time.Second
-		db, err := sql.Open("mysql", cfg.FormatDSN())
+		db, err := open("mysql", cfg.FormatDSN())
 		if err != nil {
 			return fmt.Errorf("invalid %s database", role)
 		}
@@ -56,95 +61,13 @@ func run() error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	args := os.Args[1:]
 	if len(args) == 0 {
 		args = []string{"serve"}
 	}
-	enc := json.NewEncoder(os.Stdout)
 	if args[0] != "serve" {
 		bounded, done := context.WithTimeout(ctx, 40*time.Second)
 		defer done()
-		switch args[0] {
-		case "list":
-			if len(args) != 1 {
-				return fmt.Errorf("list takes no arguments")
-			}
-			states := []cleanup.State{}
-			for _, spec := range cleanup.Specs() {
-				if store.DBs[spec.Role] == nil {
-					continue
-				}
-				st, err := store.Status(bounded, spec.ID)
-				if err != nil {
-					return err
-				}
-				states = append(states, st)
-			}
-			return enc.Encode(states)
-		case "import":
-			if len(args) != 2 {
-				return fmt.Errorf("import <PHP-export.json>")
-			}
-			f, err := os.Open(args[1])
-			if err != nil {
-				return err
-			}
-			defer func() { _ = f.Close() }()
-			e, err := cleanup.Decode(f)
-			if err != nil {
-				return err
-			}
-			for _, p := range e.Policies {
-				if err = store.ValidateSchema(bounded, p.ID); err != nil {
-					return err
-				}
-			}
-			for _, p := range e.Policies {
-				if err = store.Import(bounded, p); err != nil {
-					return fmt.Errorf("%s import failed (earlier collectors may already be imported): %w", p.ID, err)
-				}
-				if err = enc.Encode(map[string]string{"imported": p.ID}); err != nil {
-					return err
-				}
-			}
-			return nil
-		case "pause", "resume", "dry-run", "run-once":
-			if args[0] == "resume" {
-				if len(args) != 3 {
-					return fmt.Errorf("resume <collector> <php|gorge>")
-				}
-				if args[2] != "php" && args[2] != "gorge" {
-					return fmt.Errorf("resume owner must be php or gorge")
-				}
-				if err := store.ValidateSchema(bounded, args[1]); err != nil {
-					return err
-				}
-				return store.SetOwner(bounded, args[1], args[2])
-			}
-			if len(args) != 2 {
-				return fmt.Errorf("%s <collector>", args[0])
-			}
-			switch args[0] {
-			case "pause":
-				return store.SetOwner(bounded, args[1], "paused")
-			case "dry-run":
-				if err := store.ValidateSchema(bounded, args[1]); err != nil {
-					return err
-				}
-				ids, err := store.DryRun(bounded, args[1])
-				if err != nil {
-					return err
-				}
-				return enc.Encode(map[string]any{"collector": args[1], "sampleIDs": ids, "boundedSample": true})
-			case "run-once":
-				n, err := store.RunOnce(bounded, args[1])
-				if err != nil {
-					return err
-				}
-				return enc.Encode(map[string]any{"collector": args[1], "deleted": n})
-			}
-		}
-		return fmt.Errorf("commands: serve, list, import, dry-run, run-once, pause, resume")
+		return runCleanupCommand(bounded, store, args, json.NewEncoder(output))
 	}
 	if len(args) != 1 {
 		return fmt.Errorf("serve takes no arguments")
@@ -167,8 +90,101 @@ func run() error {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() { defer wg.Done(); store.Run(ctx) }()
-	err := srv.Run()
+	err := serve(srv)
 	cancel()
 	wg.Wait()
 	return err
+}
+
+func runCleanupCommand(ctx context.Context, store *cleanup.Store, args []string, enc *json.Encoder) error {
+	switch args[0] {
+	case "list":
+		if len(args) != 1 {
+			return fmt.Errorf("list takes no arguments")
+		}
+		states := []cleanup.State{}
+		for _, spec := range cleanup.Specs() {
+			if store.DBs[spec.Role] == nil {
+				continue
+			}
+			st, err := store.Status(ctx, spec.ID)
+			if err != nil {
+				return err
+			}
+			states = append(states, st)
+		}
+		return enc.Encode(states)
+	case "import":
+		if len(args) != 2 {
+			return fmt.Errorf("import <PHP-export.json>")
+		}
+		return importCleanupPolicies(ctx, store, args[1], enc)
+	case "pause", "resume", "dry-run", "run-once":
+		return runCollectorCommand(ctx, store, args, enc)
+	default:
+		return fmt.Errorf("commands: serve, list, import, dry-run, run-once, pause, resume")
+	}
+}
+
+func importCleanupPolicies(ctx context.Context, store *cleanup.Store, path string, enc *json.Encoder) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	export, err := cleanup.Decode(f)
+	if err != nil {
+		return err
+	}
+	for _, p := range export.Policies {
+		if err = store.ValidateSchema(ctx, p.ID); err != nil {
+			return err
+		}
+	}
+	for _, p := range export.Policies {
+		if err = store.Import(ctx, p); err != nil {
+			return fmt.Errorf("%s import failed (earlier collectors may already be imported): %w", p.ID, err)
+		}
+		if err = enc.Encode(map[string]string{"imported": p.ID}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runCollectorCommand(ctx context.Context, store *cleanup.Store, args []string, enc *json.Encoder) error {
+	if args[0] == "resume" {
+		if len(args) != 3 {
+			return fmt.Errorf("resume <collector> <php|gorge>")
+		}
+		if args[2] != "php" && args[2] != "gorge" {
+			return fmt.Errorf("resume owner must be php or gorge")
+		}
+		if err := store.ValidateSchema(ctx, args[1]); err != nil {
+			return err
+		}
+		return store.SetOwner(ctx, args[1], args[2])
+	}
+	if len(args) != 2 {
+		return fmt.Errorf("%s <collector>", args[0])
+	}
+	switch args[0] {
+	case "pause":
+		return store.SetOwner(ctx, args[1], "paused")
+	case "dry-run":
+		if err := store.ValidateSchema(ctx, args[1]); err != nil {
+			return err
+		}
+		ids, err := store.DryRun(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		return enc.Encode(map[string]any{"collector": args[1], "sampleIDs": ids, "boundedSample": true})
+	default: // run-once
+		n, err := store.RunOnce(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		return enc.Encode(map[string]any{"collector": args[1], "deleted": n})
+	}
 }
