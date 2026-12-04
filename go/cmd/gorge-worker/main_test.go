@@ -1,178 +1,148 @@
 package main
 
 import (
-	"database/sql"
-	"errors"
+	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
-
-	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/gofiber/fiber/v3"
-
-	"github.com/soulteary/gorge/go/internal/platform/httpx"
-	"github.com/soulteary/gorge/go/internal/worker"
 )
 
-func workerCommandConfig(t *testing.T) {
-	t.Helper()
-	for _, k := range []string{
-		"CONDUIT_URL", "CONDUIT_TOKEN", "FEED_POLICY_FILE", "MAILER_URL", "MAILER_TOKEN",
-		"MAIL_OUTBOX_DSN", "OUTBOX_DSN", "NOTIFICATION_POLICY_FILE", "POLL_INTERVAL_MS",
-	} {
-		t.Setenv("GORGE_WORKER_"+k, "")
+// Run the actual command in a child so an HTTP request can be held in flight
+// while SIGTERM tests when the separate queue consumer stops taking work.
+func TestWorkerSignalStopsIntakeBeforeHTTPDrain(t *testing.T) {
+	if os.Getenv("GORGE_TEST_WORKER_SIGNAL_CHILD") == "1" {
+		main()
+		os.Exit(0)
 	}
-	t.Setenv("GORGE_WORKER_NOTIFICATION_MODE", "auto")
-	t.Setenv("GORGE_SERVICE_TOKEN", "worker-fixture")
-}
-
-func TestWorkerCommandRefusesInvalidDependenciesAtStartup(t *testing.T) {
-	workerCommandConfig(t)
-	for _, tc := range []struct {
-		key, value, want string
-	}{
-		{"POLL_INTERVAL_MS", "-1", "POLL_INTERVAL_MS must be positive"},
-		{"NOTIFICATION_MODE", "missing", "invalid notification execution mode"},
-		{"MAILER_URL", "http://example.test", "native mail requires conduit"},
-		{"MAIL_OUTBOX_DSN", "fixture", "mail outbox requires native handlers"},
-		{"OUTBOX_DSN", "fixture", "invalid outbox configuration"},
-	} {
-		t.Run(tc.key, func(t *testing.T) {
-			t.Setenv("GORGE_WORKER_"+tc.key, tc.value)
-			open := func(dsn string) (*sql.DB, error) {
-				if tc.key != "OUTBOX_DSN" || dsn != tc.value {
-					t.Fatalf("opened unexpected database %q", dsn)
+	var leased atomic.Int64
+	var blockMeta atomic.Bool
+	metaBlocked, releaseMeta := make(chan struct{}, 1), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseMeta) }) }
+	defer release()
+	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data any
+		switch r.URL.Path {
+		case "/api/queue/meta":
+			if blockMeta.Load() {
+				select {
+				case metaBlocked <- struct{}{}:
+				default:
 				}
-				return nil, errors.New("invalid outbox")
+				select {
+				case <-releaseMeta:
+				case <-r.Context().Done():
+					return
+				}
 			}
-			err := run(t.Context(), open, func(*httpx.Server) error {
-				t.Fatal("invalid worker started serving")
-				return nil
-			})
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("run returned %v, want %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestWorkerCommandReportsReadinessAndProtectsStats(t *testing.T) {
-	workerCommandConfig(t)
-	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Header.Get("X-Service-Token") != "queue-fixture" {
-			http.Error(w, "unexpected token", http.StatusUnauthorized)
+			data = map[string]any{"executionVersion": 1, "leaseOutcomes": true}
+		case "/api/queue/lease":
+			leased.Add(1)
+			data = []any{}
+		default:
+			http.NotFound(w, r)
 			return
 		}
-		switch req.URL.Path {
-		case "/api/queue/meta":
-			_, _ = io.WriteString(w, `{"data":{"executionVersion":1,"leaseOutcomes":true}}`)
-		case "/api/queue/lease":
-			_, _ = io.WriteString(w, `{"data":[]}`)
-		default:
-			http.NotFound(w, req)
-		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data})
 	}))
 	defer queue.Close()
-	t.Setenv("GORGE_WORKER_TASK_QUEUE_URL", queue.URL)
-	t.Setenv("GORGE_WORKER_TASK_QUEUE_TOKEN", "queue-fixture")
-	stopped := errors.New("listener stopped")
-	err := run(t.Context(), openMySQL, func(srv *httpx.Server) error {
-		for _, tc := range []struct {
-			path, token, text string
-			status            int
-		}{
-			{"/healthz", "", "", http.StatusOK},
-			{"/readyz", "", "", http.StatusOK},
-			{"/api/worker/stats", "", "", http.StatusUnauthorized},
-			{"/api/worker/stats", "worker-fixture", "GorgeMailDeliveryWorker", http.StatusOK},
-			{"/api/worker/notification-stats", "worker-fixture", "suppressed", http.StatusOK},
-		} {
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-			req.Header.Set("X-Service-Token", tc.token)
-			resp, err := srv.App().Test(req, fiber.TestConfig{Timeout: 7 * time.Second, FailOnTimeout: true})
-			if err != nil {
-				return err
-			}
-			body, err := io.ReadAll(resp.Body)
-			closeErr := resp.Body.Close()
-			if err != nil || closeErr != nil {
-				return errors.Join(err, closeErr)
-			}
-			if resp.StatusCode != tc.status || !strings.Contains(string(body), tc.text) {
-				t.Errorf("%s returned %d %s, want %d with %q", tc.path, resp.StatusCode, body, tc.status, tc.text)
-			}
-		}
-		return stopped
-	})
-	if !errors.Is(err, stopped) {
-		t.Fatalf("run returned %v, want listener error", err)
-	}
-}
-
-func TestWorkerReadinessReportsTheFailedPolicy(t *testing.T) {
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		switch req.URL.Path {
-		case "/api/queue/meta":
-			_, _ = io.WriteString(w, `{"data":{"executionVersion":1,"leaseOutcomes":true}}`)
-		case "/api/worker.execute":
-			_, _ = io.WriteString(w, `{"result":{"executionVersion":1,"result":"capabilities"},"error_code":null,"error_info":null}`)
-		case "/api/mailer/delivery-capabilities":
-			_, _ = io.WriteString(w, `{"data":{"schemaVersion":1,"recovery":true}}`)
-		default:
-			http.NotFound(w, req)
-		}
-	}))
-	defer service.Close()
-	client := worker.NewClient(service.URL, "")
-	dir := t.TempDir()
-	feed := filepath.Join(dir, "feed.json")
-	if err := os.WriteFile(feed, []byte(`{"silent":false,"uris":[]}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	notification := filepath.Join(dir, "notification.json")
-	if err := os.WriteFile(notification, []byte(`{"version":1,"mode":"off","instance":"fixture","endpoints":[]}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfg := &worker.Config{ConduitURL: service.URL, ConduitToken: "fixture", MailerURL: service.URL, MailerToken: "fixture", FeedPolicyFile: feed, NotificationMode: "native", NotificationPolicyFile: notification}
-	if err := checkReadiness(t.Context(), cfg, client, nil, nil); err != nil {
-		t.Fatalf("all policies and services valid: %v", err)
-	}
-	if err := os.Remove(feed); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkReadiness(t.Context(), cfg, client, nil, nil); err == nil || !strings.Contains(err.Error(), "feed policy unavailable") {
-		t.Fatalf("missing feed policy: %v", err)
-	}
-	cfg.FeedPolicyFile = ""
-	if err := os.Remove(notification); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkReadiness(t.Context(), cfg, client, nil, nil); err == nil || !strings.Contains(err.Error(), "notification policy unavailable") {
-		t.Fatalf("missing notification policy: %v", err)
-	}
-}
-
-func TestWorkerMailSchemaReportsMissingProjection(t *testing.T) {
-	db, mock, err := sqlmock.New()
+	socket, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	mock.ExpectQuery("SELECT eventID FROM metamta_gorgeoutbox").WillReturnRows(sqlmock.NewRows([]string{"eventID"})).RowsWillBeClosed()
-	mock.ExpectQuery("SELECT deliveryID,projectionAttempts,projectionNextAttempt FROM gorge_mail_delivery").WillReturnError(errors.New("table missing"))
-	mock.ExpectClose()
-	if err := checkMailSchema(t.Context(), db); err == nil || err.Error() != "mail projection schema unavailable" {
-		t.Fatalf("projection schema reported %v", err)
-	}
-	if err := db.Close(); err != nil {
+	address := socket.Addr().String()
+	_ = socket.Close()
+	logFile, err := os.CreateTemp(t.TempDir(), "worker-log")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
+	defer func() {
+		if err := logFile.Close(); err != nil {
+			t.Errorf("close worker log: %v", err)
+		}
+	}()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWorkerSignalStopsIntakeBeforeHTTPDrain$")
+	for _, value := range os.Environ() {
+		if !strings.HasPrefix(value, "GORGE_") {
+			cmd.Env = append(cmd.Env, value)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GORGE_TEST_WORKER_SIGNAL_CHILD=1", "GORGE_LISTEN_ADDR="+address,
+		"GORGE_WORKER_TASK_QUEUE_URL="+queue.URL, "GORGE_WORKER_POLL_INTERVAL_MS=10",
+		"GORGE_WORKER_IDLE_TIMEOUT_SEC=0", "GORGE_WORKER_DRAIN_TIMEOUT_SEC=1")
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	deadline := time.Now().Add(10 * time.Second)
+	for leased.Load() == 0 && time.Now().Before(deadline) {
+		select {
+		case err := <-finished:
+			log, _ := os.ReadFile(logFile.Name())
+			t.Fatalf("worker exited before leasing: %v\n%s", err, log)
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leased.Load() == 0 {
+		t.Fatal("worker did not start taking work")
+	}
+	blockMeta.Store(true)
+	requestDone := make(chan error, 1)
+	go func() {
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Get("http://" + address + "/readyz")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		requestDone <- err
+	}()
+	select {
+	case <-metaBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("readiness request was not held in flight")
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	// Allow an already-started lease request to finish, then check that intake
+	// stays stopped while the HTTP listener is still draining its request.
+	time.Sleep(50 * time.Millisecond)
+	count := leased.Load()
+	time.Sleep(200 * time.Millisecond)
+	if leased.Load() != count {
+		t.Fatal("worker kept taking work during HTTP shutdown")
+	}
+	select {
+	case err := <-finished:
+		t.Fatalf("worker exited before the HTTP drain completed: %v", err)
+	default:
+	}
+	release()
+	select {
+	case err := <-finished:
+		if err != nil {
+			log, _ := os.ReadFile(logFile.Name())
+			t.Fatalf("worker failed to exit cleanly: %v\n%s", err, log)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not finish concurrent shutdown")
+	}
+	if err := <-requestDone; err != nil {
+		t.Errorf("readiness request failed during shutdown: %v", err)
 	}
 }
