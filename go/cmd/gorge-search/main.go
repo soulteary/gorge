@@ -29,6 +29,14 @@ func main() {
 }
 
 func run(serve func(*httpx.Server) error) error {
+	return runSearch(search.OpenProjection, sql.Open, serve)
+}
+
+func runSearch(
+	openProjection func(context.Context, *search.ProjectionConfig, string) (*search.ProjectionIngress, *sql.DB, error),
+	openDatabase func(string, string) (*sql.DB, error),
+	serve func(*httpx.Server) error,
+) error {
 	cfg, err := search.Load()
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
@@ -39,7 +47,7 @@ func run(serve func(*httpx.Server) error) error {
 		return fmt.Errorf("failed to initialise backends: %w", err)
 	}
 
-	ingress, controlDB, err := search.OpenProjection(context.Background(), cfg.Projection, cfg.ServiceToken)
+	ingress, controlDB, err := openProjection(context.Background(), cfg.Projection, cfg.ServiceToken)
 	if err != nil {
 		return err
 	}
@@ -57,20 +65,11 @@ func run(serve func(*httpx.Server) error) error {
 	var relayWG sync.WaitGroup
 	defer func() { stopRelay(); relayWG.Wait() }()
 	if cfg.Projection != nil && cfg.Projection.SourceOutboxDSN != "" {
-		source, err := sql.Open("mysql", cfg.Projection.SourceOutboxDSN)
+		source, err := openSourceOutbox(context.Background(), cfg.Projection.SourceOutboxDSN, openDatabase)
 		if err != nil {
-			return errors.New("invalid search outbox database configuration")
+			return err
 		}
 		defer func() { stopRelay(); relayWG.Wait(); _ = source.Close() }()
-		checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		rows, err := source.QueryContext(checkCtx, "SELECT eventID,payload,attempts,nextAttempt,deliveredEpoch,lastError FROM search_gorgeoutbox LIMIT 0")
-		cancel()
-		if err != nil {
-			return errors.New("search outbox database or schema unavailable")
-		}
-		if err := rows.Close(); err != nil {
-			return errors.New("search outbox database or schema unavailable")
-		}
 		ingress.SourceOutbox = source
 		relay := &projection.Relay{Source: source, Store: &projection.MySQLStore{DB: controlDB}, Namespace: ingress.Namespace, Targets: ingress.Targets}
 		relayWG.Add(1)
@@ -138,4 +137,22 @@ func run(serve func(*httpx.Server) error) error {
 	})
 
 	return serve(srv)
+}
+
+func openSourceOutbox(ctx context.Context, dsn string, open func(string, string) (*sql.DB, error)) (*sql.DB, error) {
+	source, err := open("mysql", dsn)
+	if err != nil {
+		return nil, errors.New("invalid search outbox database configuration")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rows, err := source.QueryContext(checkCtx, "SELECT eventID,payload,attempts,nextAttempt,deliveredEpoch,lastError FROM search_gorgeoutbox LIMIT 0")
+	if err == nil {
+		err = rows.Close()
+	}
+	if err != nil {
+		_ = source.Close()
+		return nil, errors.New("search outbox database or schema unavailable")
+	}
+	return source, nil
 }
