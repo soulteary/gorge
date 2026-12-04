@@ -163,8 +163,10 @@ func (s *MySQLStore) Lease(ctx context.Context, limit int, leaseOwner string, ta
 		if err != nil {
 			return nil, fmt.Errorf("select unleased: %w", err)
 		}
-		ids := scanIDs(rows)
-		_ = rows.Close()
+		ids, err := scanIDs(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan unleased tasks: %w", err)
+		}
 
 		if len(ids) > 0 {
 			res, err := tx.ExecContext(ctx,
@@ -198,8 +200,10 @@ func (s *MySQLStore) Lease(ctx context.Context, limit int, leaseOwner string, ta
 		if err != nil {
 			return nil, fmt.Errorf("select expired: %w", err)
 		}
-		ids := scanIDs(rows)
-		_ = rows.Close()
+		ids, err := scanIDs(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan expired tasks: %w", err)
+		}
 
 		if len(ids) > 0 {
 			_, err := tx.ExecContext(ctx,
@@ -607,15 +611,20 @@ func nullStr(s string) any {
 	return s
 }
 
-func scanIDs(rows *sql.Rows) []int64 {
+func scanIDs(rows *sql.Rows) ([]int64, error) {
+	defer func() { _ = rows.Close() }()
 	var ids []int64
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err == nil {
-			ids = append(ids, id)
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
+		ids = append(ids, id)
 	}
-	return ids
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func placeholders(n int) string {
