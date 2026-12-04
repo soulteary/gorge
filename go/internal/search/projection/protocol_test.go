@@ -87,3 +87,31 @@ func TestRejectUnsafeProjections(t *testing.T) {
 	}
 
 }
+
+func TestProjectionVersionFieldsHaveIndependentBounds(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		edit func(*contracts.SearchProjection)
+	}{
+		{"missing serializer", func(e *contracts.SearchProjection) { e.SerializerVersion = "" }},
+		{"long serializer", func(e *contracts.SearchProjection) { e.SerializerVersion = strings.Repeat("s", 129) }},
+		{"missing source", func(e *contracts.SearchProjection) { e.SourceVersion = "" }},
+		{"long source", func(e *contracts.SearchProjection) { e.SourceVersion = strings.Repeat("s", 513) }},
+		{"invalid UTF-8 source", func(e *contracts.SearchProjection) { e.SourceVersion = string([]byte{0xff}) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			event := goldenEvent(t)
+			tt.edit(event)
+			if _, err := Validate(event); err == nil || err.Error() != "serializerVersion and sourceVersion required" {
+				t.Fatalf("Validate() error = %v", err)
+			}
+		})
+	}
+
+	event := goldenEvent(t)
+	event.SerializerVersion = strings.Repeat("s", 128)
+	event.SourceVersion = strings.Repeat("s", 512)
+	if _, err := Validate(event); err != nil {
+		t.Fatalf("valid version fields at the limits: %v", err)
+	}
+}
