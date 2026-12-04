@@ -28,7 +28,9 @@ func deliverTestWebhook(t *testing.T, delivery, event, body string) (int, []stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
 	return resp.StatusCode, sink.tasks
 }
 
