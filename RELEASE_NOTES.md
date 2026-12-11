@@ -1,8 +1,8 @@
-# Gorge 2026.12.12-r1
+# Gorge 2026.12.12-r2
 
 ## English
 
-This release pairs with Phorge `2026.12.12-r1` at `999bccd81dcf21b77b655b0b562707326e764744`.
+This release pairs with Phorge `2026.12.12-r2` at `0c902bf516ce729bc84a17d3ecdc567c27eff7ac`.
 
 - Build the Go services with Go 1.27.5 and the locked multi-architecture base images.
 - Roll back MySQL task leasing when candidate reads fail.
@@ -12,7 +12,7 @@ Use the exact source revisions and image digests in `release-manifest.json` for 
 
 ## 中文
 
-本版与 Phorge `2026.12.12-r1` 配对，Phorge 源码为 `999bccd81dcf21b77b655b0b562707326e764744`。
+本版与 Phorge `2026.12.12-r2` 配对，Phorge 源码为 `0c902bf516ce729bc84a17d3ecdc567c27eff7ac`。
 
 - 使用 Go 1.27.5 和固定的多架构基础镜像构建 Go 服务。
 - 在读取候选任务失败时回滚 MySQL 任务租约事务。
