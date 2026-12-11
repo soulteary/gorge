@@ -1,3 +1,27 @@
+# Gorge 2026.12.12-r2
+
+## English
+
+This release pairs with Phorge `2026.12.12-r2` at `0c902bf516ce729bc84a17d3ecdc567c27eff7ac`.
+
+- Build the Go services with Go 1.27.5 and the locked multi-architecture base images.
+- Roll back MySQL task leasing when candidate reads fail.
+- Expand regression coverage for queue leases, storage recovery, mail delivery, search projection, and service startup.
+
+Use the exact source revisions and image digests in `release-manifest.json` for deployment. The manifest records the scope of the paired backend acceptance. Validate browser workflows, external mail delivery, and restore procedures in the deployment environment.
+
+## 中文
+
+本版与 Phorge `2026.12.12-r2` 配对，Phorge 源码为 `0c902bf516ce729bc84a17d3ecdc567c27eff7ac`。
+
+- 使用 Go 1.27.5 和固定的多架构基础镜像构建 Go 服务。
+- 在读取候选任务失败时回滚 MySQL 任务租约事务。
+- 扩充队列租约、存储恢复、邮件投递、搜索投影和服务启动的回归测试。
+
+部署使用 `release-manifest.json` 记录的精确源码提交与镜像摘要。清单记录配对后端验收范围。浏览器业务流程、外部邮件投递及恢复流程需在部署环境另行验证。
+
+---
+
 # Gorge 2026.11.17-r1
 
 Release preparation only. No image publication, signature verification or
