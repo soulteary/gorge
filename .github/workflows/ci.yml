@@ -45,7 +45,7 @@ jobs:
       - name: Test required-check fail-closed paths
         run: python3 -m unittest discover -s .github/scripts/governance -p '*_test.py'
       - name: Set up PHP for release predicate tests
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: '8.5.13'
           extensions: opcache
@@ -253,26 +253,26 @@ jobs:
           test ! -L .github
           # Keep tracked report links available to documentation tests.
           rm -rf -- .github/test-results
-      - name: Test, race and coverage (GTR v1.1.3)
+      - name: Test, race and coverage (GTR v1.1.4)
         id: go_test_report
-        uses: soulteary/go-test-report-action@2760569379a1c95a195c602872ba00cd61495d89  # v1.1.3
+        uses: soulteary/go-test-report-action@a4b5a3903e0110916902813d86eb3c8ac6ba03d3 # v1.1.4
         with:
           directory: go
           packages: "./..."
           race: "true"
           coverage_threshold: "0"
           test_args: "-count=1"
-          version: "v1.1.3"
+          version: "v1.1.4"
           cover_mode: "atomic"
           commit: "false"
         if: github.event_name == 'pull_request' && runner.os == 'Linux'
-      - name: Go quality report (v1.1.3)
+      - name: Go quality report (v1.1.8)
         if: "!cancelled() && (github.event_name == 'pull_request' && runner.os == 'Linux') && steps.report_cleanup.outcome == 'success'"
         id: go_report_card
-        uses: soulteary/goreportcard-action@9744d0297ca0116cd4ef83e4ff6f3ba42a65a24d  # v1.1.7
+        uses: soulteary/goreportcard-action@18997c189c7e1da895bed1277d829bff666d44b8 # v1.1.8
         with:
           directory: go
-          version: "v1.1.7"
+          version: "v1.1.8"
           threshold: "0"
           report: "true"
           commit: "false"
@@ -318,9 +318,9 @@ jobs:
       # The action resolves the module itself, so it takes working-directory as
       # an input rather than honouring the shell-level one.
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          version: v2.15.0
+          version: v2.16.0
           working-directory: go
           args: --timeout=5m
           only-new-issues: false
@@ -342,7 +342,7 @@ jobs:
           cache-dependency-path: go/go.sum
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Run security scan
         working-directory: go
